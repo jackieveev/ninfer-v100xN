@@ -153,6 +153,33 @@ build-v100-tp4/bench/ninfer_v100_ttft_bench \
   '无视觉-mtp4-满上下文-长上下文速度优化'
 ```
 
+## Teacher-forced logit drift
+
+`ninfer_v100_logit_drift` compares the numerical behavior of two builds or configurations of
+one artifact on the same exact tokens. `corpus` greedily extends each case's message file with a
+reference configuration and saves the token IDs; `probe` replays them with prefix reuse and
+records full-vocabulary BF16 logits at the configured positions. The logits come from prefill
+finalization, so the probes cover the prefill route with short suffix steps; decode-only profiles
+(`volta_long_attention`, `volta_fast_decode`, MTP verification) are not exercised. A profile is
+`{"tp", "devices", "max_context", "prefill_chunk", "kv": "int8"|"bf16", "cuda_graph",
+"volta_long_attention", "volta_fast_decode"}`; a case is `{"name", "messages", "thinking",
+"continue_tokens", "probe_stride", "probe_count"}`.
+
+[`logit_drift.py`](../tools/v100/logit_drift.py) (NumPy) reports full-vocabulary
+KL(reference‖test), top-1 agreement and the NLL change of the saved continuation, overall and per
+case. The corpus favors its generating configuration, so NLL changes are relative. On the TP2
+Coder390 QUASAR artifact the prefill route is bit-identical across 1024/2048 chunks, so a bit-exact
+change must leave the `.bin` files byte-identical; INT8 versus BF16 KV measures a mean KL of
+5.9e-4 with 100% top-1 agreement over 198 positions.
+
+```bash
+cmake --build build --target ninfer_v100_logit_drift -j24
+build/bench/ninfer_v100_logit_drift corpus "$WEIGHTS" ref_profile.json cases.json corpus.json
+build/bench/ninfer_v100_logit_drift probe "$WEIGHTS" ref_profile.json corpus.json out/ref
+build/bench/ninfer_v100_logit_drift probe "$WEIGHTS" test_profile.json corpus.json out/test
+python3 tools/v100/logit_drift.py out/ref out/test --json out/summary.json
+```
+
 ## Linear Op benchmark
 
 `ninfer_linear_bench` measures only the public pure `linear()` contract. It supports Q4, Q5, Q6,

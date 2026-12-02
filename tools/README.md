@@ -22,6 +22,7 @@ for the selected tool.
 | Run benchmark matrices | [`bench/`](bench/README.md) |
 | Evaluate native RAM-KV on fixed long-context fixtures | [`v100/bench_ram_kv.py`](v100/bench_ram_kv.py) |
 | Measure stop-aware TP2 task output on saved workloads | [`v100/bench_tasks.cpp`](v100/bench_tasks.cpp), see [`bench/README.md`](../bench/README.md#stop-aware-v100-task-probes) |
+| Compare teacher-forced logits between builds or configurations | [`v100/logit_drift.cpp`](v100/logit_drift.cpp) and [`v100/logit_drift.py`](v100/logit_drift.py), see [`bench/README.md`](../bench/README.md#teacher-forced-logit-drift) |
 | Record read-only V100/reset telemetry | [`v100/health_log.py`](v100/health_log.py) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
 | Measure fully cached HTTP first-text latency, fresh/reused connections | [`v100/bench_http_ttft.py`](v100/bench_http_ttft.py) |

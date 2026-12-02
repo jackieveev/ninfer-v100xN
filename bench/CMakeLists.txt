@@ -80,6 +80,12 @@ target_include_directories(ninfer_v100_task_bench PRIVATE
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(ninfer_v100_task_bench PRIVATE ninfer_engine)
 
+# Teacher-forced full-vocabulary logit capture; compare runs with tools/v100/logit_drift.py.
+add_executable(ninfer_v100_logit_drift ${PROJECT_SOURCE_DIR}/tools/v100/logit_drift.cpp)
+target_include_directories(ninfer_v100_logit_drift PRIVATE
+  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(ninfer_v100_logit_drift PRIVATE ninfer_engine ninfer_product_prompt_input)
+
 add_executable(ninfer_v100_ttft_bench ${PROJECT_SOURCE_DIR}/tools/v100/bench_ttft.cpp)
 target_include_directories(ninfer_v100_ttft_bench PRIVATE
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party)
