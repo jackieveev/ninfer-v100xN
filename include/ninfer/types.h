@@ -154,8 +154,8 @@ struct EngineOptions {
     bool enable_vision                     = false;
     // CPU keeps the complete visual encoder in host RAM; only embeddings reach the GPU.
     VisionDevice vision_device             = VisionDevice::Gpu;
-    // Aggregate merged visual tokens per prompt; startup Vision scratch and transient allocations
-    // use min(max_context, vision_max_tokens), independent of the text context ceiling.
+    // Merged visual tokens per image/video item; startup Vision scratch and transient allocations
+    // use min(max_context, vision_max_tokens). A prompt's items together are bounded by max_context.
     std::uint32_t vision_max_tokens         = kMaximumVisionTokenBudget;
     bool use_cuda_graph                    = true;
     LoadProgress load_progress;
