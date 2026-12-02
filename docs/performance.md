@@ -4,6 +4,30 @@ Local hardware: 2 × Tesla V100-SXM2 16 GB, SXM2-to-PCIe adapters, PCIe 3.0 ×16
 
 [llama.cpp / LM Studio controls](llama-comparison.md) · [Other V100 profiles](performance-v100.md) · [TP4/NVLink](tp4.md) · [RAM-KV/PP2](experiments.md) · [Inherited upstream campaigns](performance-upstream.md)
 
+## TP2 PCIe sliced row-parallel transfer (2026-12-02)
+
+Host: the two-card PCIe host above (host-bridge P2P, 180 W limit reached throughout prefill).
+Artifact: a full-NVFP4 Qwen3.8-27B v3 derivative (Coder390) with W8 vocabulary endpoints.
+Workload: the 64512-token `long_niah_64k` prompt, one output token, 72000 capacity, chunk 2048,
+INT8 group-64 KV, MTP4, optimized proposal head, long attention and CUDA Graphs.
+
+Whole-prefill profiling attributed about 16% of 64K prefill to serialized TP2 wide-reduction
+copies (85 GB per device at the 9.8 GB/s PCIe ceiling). Wide SM70 TP2 row-parallel NVFP4/FP8
+projections (T ≥ 1024) now run their CUTLASS GEMM in up to four token slices from one
+dequantized weight image, and a startup-owned copy stream pushes each completed slice into the
+peer's staging while the next slice computes. Pulls from a side stream ran at only
+7.2–7.6 GB/s while the peer's GEMM occupied its HBM; pushes keep 9.8 GB/s. Interleaved runs:
+
+| Build | Prefill tok/s |
+|---|---:|
+| Before | 1196.6 / 1161.5 |
+| Sliced push transfer | **1279.0 / 1246.8** (+7.1%) |
+
+The contraction, rank-0 residual fold and `buffer += peer` combine are unchanged; teacher-forced
+full-vocabulary logits over 198 corpus positions, including the 64K prompt, are byte-identical
+to the previous build. A 4096-token prefill chunk instead gained only 1.8% for 188 MiB more
+workspace (about 11K tokens of context on these cards) and was not adopted.
+
 ## TP2 PCIe sampled MTP and Split-D prefill (2026-11-09)
 
 Host: 2 × V100-SXM2 16 GB on PCIe 3.0 P2P without NVLink, 175 W limit, CUDA 12.8 / SM70.

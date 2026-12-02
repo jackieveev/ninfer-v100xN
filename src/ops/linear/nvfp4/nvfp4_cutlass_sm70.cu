@@ -143,7 +143,8 @@ std::size_t workspace_bytes_impl(std::int32_t n, std::int32_t k, std::int32_t co
 
 template <class ElementOutput, int TileN>
 void launch_impl(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, std::span<const std::int32_t> slice_end,
+                 const std::function<void(int)>& after_slice) {
     using Gemm = GemmFor<ElementOutput, TileN>;
     const std::int32_t k    = x.ne[0];
     const std::int32_t cols = x.ne[1];
@@ -183,36 +184,47 @@ void launch_impl(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& 
                                                       x_fp16, x_count);
     CUDA_CHECK(cudaGetLastError());
 
-    Gemm gemm_op;
-    typename Gemm::Arguments arguments{
-        problem_size, {x_fp16, k}, {w_fp16, k}, {static_cast<ElementOutput*>(out.data), n},
-        {static_cast<ElementOutput*>(out.data), n},
-        {ElementComputeEpilogue(1), ElementComputeEpilogue(0)}, 1};
-    cutlass::Status status = gemm_op.can_implement(arguments);
-    if (status != cutlass::Status::kSuccess) {
-        throw std::runtime_error("nvfp4_cutlass_sm70: CUTLASS can_implement failed");
+    std::int32_t begin = 0;
+    for (std::size_t slice = 0; slice < slice_end.size(); ++slice) {
+        const std::int32_t rows = slice_end[slice] - begin;
+        auto* output = static_cast<ElementOutput*>(out.data) + static_cast<std::int64_t>(begin) * n;
+        Gemm gemm_op;
+        typename Gemm::Arguments arguments{
+            cutlass::gemm::GemmCoord(rows, n, k),
+            {x_fp16 + static_cast<std::int64_t>(begin) * k, k}, {w_fp16, k}, {output, n},
+            {output, n}, {ElementComputeEpilogue(1), ElementComputeEpilogue(0)}, 1};
+        cutlass::Status status = gemm_op.can_implement(arguments);
+        if (status != cutlass::Status::kSuccess) {
+            throw std::runtime_error("nvfp4_cutlass_sm70: CUTLASS can_implement failed");
+        }
+        status = gemm_op.initialize(arguments, scratch.gemm_workspace.data, stream);
+        if (status != cutlass::Status::kSuccess) {
+            throw std::runtime_error("nvfp4_cutlass_sm70: CUTLASS initialize failed");
+        }
+        status = gemm_op(stream);
+        if (status != cutlass::Status::kSuccess) {
+            throw std::runtime_error("nvfp4_cutlass_sm70: CUTLASS gemm() failed");
+        }
+        CUDA_CHECK(cudaGetLastError());
+        if (after_slice) { after_slice(static_cast<int>(slice)); }
+        begin = slice_end[slice];
     }
-    status = gemm_op.initialize(arguments, scratch.gemm_workspace.data, stream);
-    if (status != cutlass::Status::kSuccess) {
-        throw std::runtime_error("nvfp4_cutlass_sm70: CUTLASS initialize failed");
-    }
-    status = gemm_op(stream);
-    if (status != cutlass::Status::kSuccess) {
-        throw std::runtime_error("nvfp4_cutlass_sm70: CUTLASS gemm() failed");
-    }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 template <class ElementOutput>
 void launch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
-            cudaStream_t stream) {
+            cudaStream_t stream, std::span<const std::int32_t> slice_end,
+            const std::function<void(int)>& after_slice) {
+    if (slice_end.empty() || slice_end.back() != x.ne[1]) {
+        throw std::invalid_argument("nvfp4_cutlass_sm70: slices must cover every token");
+    }
     // The same 64x64 warp contraction gains output-column reuse on the wide TP2 MLPs.
     // Narrow calls and other registered geometries retain their measured 128-column tile.
     if (x.ne[1] >= 2048 && ((w.n == 17408 && w.k == 5120) ||
                              (w.n == 5120 && w.k == 8704))) {
-        launch_impl<ElementOutput, 256>(x, w, out, ws, stream);
+        launch_impl<ElementOutput, 256>(x, w, out, ws, stream, slice_end, after_slice);
     } else {
-        launch_impl<ElementOutput, 128>(x, w, out, ws, stream);
+        launch_impl<ElementOutput, 128>(x, w, out, ws, stream, slice_end, after_slice);
     }
 }
 
@@ -225,12 +237,21 @@ std::size_t nvfp4_cutlass_sm70_workspace_bytes(std::int32_t n, std::int32_t k,
 
 void nvfp4_cutlass_sm70_launch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
                                cudaStream_t stream) {
-    launch<cutlass::bfloat16_t>(x, w, out, ws, stream);
+    const std::int32_t whole = x.ne[1];
+    launch<cutlass::bfloat16_t>(x, w, out, ws, stream, std::span(&whole, 1), {});
+}
+
+void nvfp4_cutlass_sm70_sliced_launch(const Tensor& x, const Weight& w, Tensor& out,
+                                      WorkspaceArena& ws, cudaStream_t stream,
+                                      std::span<const std::int32_t> slice_end,
+                                      const std::function<void(int)>& after_slice) {
+    launch<cutlass::bfloat16_t>(x, w, out, ws, stream, slice_end, after_slice);
 }
 
 void nvfp4_cutlass_sm70_fp32_launch(const Tensor& x, const Weight& w, Tensor& out,
                                     WorkspaceArena& ws, cudaStream_t stream) {
-    launch<float>(x, w, out, ws, stream);
+    const std::int32_t whole = x.ne[1];
+    launch<float>(x, w, out, ws, stream, std::span(&whole, 1), {});
 }
 
 } // namespace ninfer::ops::detail

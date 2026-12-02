@@ -41,4 +41,17 @@ void allreduce_published_sum_rmsnorm(std::span<const Tensor> buffer,
     const ExecutionContext& ec, const PeerEvents& events);
 void allreduce_sum4_launch(const std::array<Tensor, 4>& inputs, const Tensor& output,
                           cudaStream_t stream);
+
+// TP2 sliced in-place sum of wide [D,T] BF16 buffers, the same `buffer += peer` formula as
+// allreduce_sum. Protocol, all on the ranks' compute streams unless noted:
+//   1. allreduce_sliced_begin records transfer_start before the producing GEMMs are issued;
+//   2. the producer records slice_ready(r, i) after token range [slice_end[i-1], slice_end[i])
+//      of buffer[r] is complete, for every slice;
+//   3. allreduce_sliced_finish pushes each rank's slices into the peer's staging on the transfer
+//      streams, then combines (and applies `norm` when given) once both pushes have retired.
+void allreduce_sliced_begin(const ExecutionContext& ec, const PeerEvents& events);
+void allreduce_sliced_finish(std::span<const Tensor> buffer, std::span<const Tensor> staging,
+                             std::span<const std::int32_t> slice_end,
+                             const ReplicatedRmsNorm* norm, const ExecutionContext& ec,
+                             const PeerEvents& events);
 } // namespace ninfer::ops::detail

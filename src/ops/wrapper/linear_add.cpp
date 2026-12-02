@@ -16,9 +16,15 @@
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_add/q5/q5_linear_add_plan.h"
 #include "ops/linear_add/w8/w8_linear_add_plan.h"
+#ifdef NINFER_VOLTA_BUILD
+#include "ops/linear/fp8/fp8_cutlass_sm70.h"
+#include "ops/linear/nvfp4/nvfp4_cutlass_sm70.h"
+#endif
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 
@@ -426,6 +432,83 @@ void issue_plain_rank(const Tensor& x, const Weight& w, Tensor& residual, Linear
     dispatch_linear(x, w, residual, policy, workspace, stream);
 }
 
+#ifdef NINFER_VOLTA_BUILD
+// Wide SM70 TP2 projections whose fused and plain ranks both reach the CUTLASS SM70 GEMM:
+// rank 0's LinearThenAdd route and rank 1's linear() at T >= 128 for these A16 shard shapes.
+constexpr std::int32_t kSlicedMinTokens = 1024;
+constexpr std::int32_t kSliceAlignment  = 128;
+
+bool sliced_tp2_supported(std::span<const Tensor> x, std::span<const Weight> w,
+                          LinearPolicy policy, std::span<WorkspaceArena* const> workspace,
+                          const ExecutionContext& ec, const PeerEvents& events) {
+    bool supported = ec.device_count == 2 && policy == LinearPolicy::A16Only &&
+                     events.sliced_transfer() && x[0].ne[1] >= kSlicedMinTokens;
+    for (int rank = 0; rank < ec.device_count && supported; ++rank) {
+        supported &= ec.dev[rank]->sm() == 70 && workspace[rank] != nullptr &&
+                     x[rank].dtype == DType::BF16 &&
+                     (w[rank].qtype == QType::NVFP4 ||
+                      w[rank].qtype == QType::FP8_E4M3FN_ROW_BF16S) &&
+                     w[rank].n == 5120 && (w[rank].k == 3072 || w[rank].k == 8704);
+    }
+    return supported;
+}
+
+void sliced_project(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
+                    cudaStream_t stream, std::span<const std::int32_t> slice_end,
+                    const std::function<void(int)>& after_slice) {
+    validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
+    if (w.qtype == QType::NVFP4) {
+        detail::nvfp4_cutlass_sm70_sliced_launch(x, w, out, workspace, stream, slice_end, after_slice);
+    } else {
+        detail::fp8_cutlass_sm70_sliced_launch(x, w, out, workspace, stream, slice_end, after_slice);
+    }
+}
+
+// Each rank's contribution is produced in token slices; each completed slice is pushed to the
+// peer on the transfer stream while the next slice's GEMM runs. Rank 0 folds the residual into
+// each slice exactly as LinearThenAdd does, and the combine is allreduce_sum's `buffer += peer`.
+void sliced_tp2(std::span<const Tensor> x, std::span<const Weight> w,
+                std::span<const Tensor> residual, std::span<const Tensor> staging,
+                std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec,
+                const PeerEvents& events, const ReplicatedRmsNorm* norm) {
+    const std::int32_t tokens = x[0].ne[1];
+    const auto slices = static_cast<std::int32_t>(
+        std::min<std::int32_t>(PeerEvents::kTransferSlices, tokens / (kSlicedMinTokens / 2)));
+    const std::int32_t slice_tokens =
+        ((tokens + slices - 1) / slices + kSliceAlignment - 1) / kSliceAlignment * kSliceAlignment;
+    std::array<std::int32_t, PeerEvents::kTransferSlices> ends{};
+    std::size_t count = 0;
+    for (std::int32_t end = slice_tokens; count == 0 || ends[count - 1] < tokens; end += slice_tokens) {
+        ends[count++] = std::min(end, tokens);
+    }
+    const std::span<const std::int32_t> slice_end(ends.data(), count);
+
+    detail::allreduce_sliced_begin(ec, events);
+    detail::for_each_rank(ec, [&](int rank) {
+        const cudaStream_t stream = ec.dev[rank]->stream;
+        WorkspaceArena& arena     = *workspace[rank];
+        const auto record = [&](int slice) {
+            CUDA_CHECK(cudaEventRecord(events.slice_ready(rank, slice), stream));
+        };
+        if (rank == 0) {
+            auto scope       = arena.scope();
+            Tensor projected = arena.alloc(DType::BF16, {w[0].n, tokens}, 256);
+            sliced_project(x[0], w[0], projected, arena, stream, slice_end, [&](int slice) {
+                const std::int32_t begin = slice == 0 ? 0 : slice_end[slice - 1];
+                const std::int32_t width = slice_end[slice] - begin;
+                Tensor target = residual[0].slice(1, begin, width);
+                residual_add(projected.slice(1, begin, width), target, stream);
+                record(slice);
+            });
+        } else {
+            Tensor target = residual[rank];
+            sliced_project(x[rank], w[rank], target, arena, stream, slice_end, record);
+        }
+    });
+    detail::allreduce_sliced_finish(residual, staging, slice_end, norm, ec, events);
+}
+#endif
+
 } // namespace
 
 void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
@@ -524,6 +607,10 @@ void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> 
             detail::allreduce_published_sum_rmsnorm_to(staging, residual, *norm, ec, events);
         } else if (norm != nullptr) allreduce_sum_rmsnorm_to(staging, residual, *norm, ec, events);
         else allreduce_sum_to(staging, residual, ec, events);
+        return;
+    }
+    if (sliced_tp2_supported(x, w, policy, workspace, ec, events)) {
+        sliced_tp2(x, w, residual, staging, workspace, ec, events, norm);
         return;
     }
 #endif

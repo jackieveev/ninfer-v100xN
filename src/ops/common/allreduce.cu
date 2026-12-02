@@ -476,6 +476,26 @@ PeerEvents::PeerEvents(const ExecutionContext& ec, bool direct_peer_access, Host
         inputs_ready_[rank] = created[rank];
         pull_done_[rank] = created[ec.device_count + rank];
     }
+    if (ec.device_count == 2) {
+        try {
+            for (int rank = 0; rank < 2; ++rank) {
+                CurrentDeviceGuard::set(ec.dev[rank]->device);
+                Transfer& transfer = transfer_[rank];
+                CUDA_CHECK(cudaStreamCreateWithFlags(&transfer.stream, cudaStreamNonBlocking));
+                CUDA_CHECK(cudaEventCreateWithFlags(&transfer.start, cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&transfer.done, cudaEventDisableTiming));
+                for (cudaEvent_t& event : transfer.slice) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                }
+            }
+        } catch (...) {
+            destroy_transfer();
+            for (cudaEvent_t event : created) { if (event) cudaEventDestroy(event); }
+            inputs_ready_ = {};
+            pull_done_ = {};
+            throw;
+        }
+    }
     // Seed pull_done with completed events so the first collective may use the same inter-call
     // lifetime edge as every later one.
     for (int rank = 0; rank < ec.device_count; ++rank) {
@@ -489,7 +509,23 @@ PeerEvents::PeerEvents(const ExecutionContext& ec, bool direct_peer_access, Host
     }
 }
 
+void PeerEvents::destroy_transfer() noexcept {
+    for (Transfer& transfer : transfer_) {
+        for (cudaEvent_t* event : {&transfer.start, &transfer.done}) {
+            if (*event) cudaEventDestroy(*event);
+            *event = nullptr;
+        }
+        for (cudaEvent_t& event : transfer.slice) {
+            if (event) cudaEventDestroy(event);
+            event = nullptr;
+        }
+        if (transfer.stream) cudaStreamDestroy(transfer.stream);
+        transfer.stream = nullptr;
+    }
+}
+
 PeerEvents::~PeerEvents() {
+    destroy_transfer();
     for (auto* group : {&inputs_ready_, &pull_done_}) {
         for (cudaEvent_t& event : *group) {
             if (event == nullptr) { continue; }
@@ -505,13 +541,14 @@ PeerEvents::~PeerEvents() {
 
 PeerEvents::PeerEvents(PeerEvents&& other) noexcept
     : inputs_ready_(other.inputs_ready_), pull_done_(other.pull_done_),
-      packets_(std::move(other.packets_)),
+      transfer_(other.transfer_), packets_(std::move(other.packets_)),
       host_packets_(std::move(other.host_packets_)),
       host_packet_aliases_(other.host_packet_aliases_),
       host_packet_epochs_(std::move(other.host_packet_epochs_)),
       direct_peer_access_(other.direct_peer_access_), ranks_(other.ranks_) {
     other.inputs_ready_ = {};
     other.pull_done_    = {};
+    other.transfer_     = {};
     other.host_packet_aliases_ = {};
     other.direct_peer_access_ = false;
     other.ranks_ = 0;
@@ -522,6 +559,7 @@ PeerEvents& PeerEvents::operator=(PeerEvents&& other) noexcept {
     // held, in exactly one place.
     inputs_ready_.swap(other.inputs_ready_);
     pull_done_.swap(other.pull_done_);
+    transfer_.swap(other.transfer_);
     packets_.swap(other.packets_);
     host_packets_.swap(other.host_packets_);
     host_packet_aliases_.swap(other.host_packet_aliases_);
@@ -733,6 +771,78 @@ void allreduce_sum(std::span<const Tensor> buffer, std::span<const Tensor> stagi
                 inputs[source].data = byte_offset(staging[rank].data, source * bytes);
             }
             detail::allreduce_sum4_launch(inputs, buffer[rank], local.stream);
+        }
+    }
+}
+
+void detail::allreduce_sliced_begin(const ExecutionContext& ec, const PeerEvents& events) {
+    require(ec.device_count == 2 && events.live() && events.ranks() == 2 && events.sliced_transfer(),
+            "allreduce_sliced_begin: requires TP2 sliced-transfer events");
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < 2; ++rank) {
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        CUDA_CHECK(cudaEventRecord(events.transfer_start(rank), ec.dev[rank]->stream));
+    }
+}
+
+void detail::allreduce_sliced_finish(std::span<const Tensor> buffer, std::span<const Tensor> staging,
+                                     std::span<const std::int32_t> slice_end,
+                                     const ReplicatedRmsNorm* norm, const ExecutionContext& ec,
+                                     const PeerEvents& events) {
+    validate_sum(buffer, staging, ec, events);
+    require(ec.device_count == 2 && events.sliced_transfer(),
+            "allreduce_sliced_finish: requires TP2 sliced-transfer events");
+    require(buffer[0].ne[2] == 1 && buffer[0].ne[3] == 1 && !slice_end.empty() &&
+            slice_end.size() <= static_cast<std::size_t>(PeerEvents::kTransferSlices) &&
+            slice_end.back() == buffer[0].ne[1],
+            "allreduce_sliced_finish: slices must partition a [D,T] buffer");
+    for (std::size_t i = 0; i < slice_end.size(); ++i) {
+        require(slice_end[i] > (i == 0 ? 0 : slice_end[i - 1]),
+                "allreduce_sliced_finish: slice ends must increase");
+    }
+    if (norm != nullptr) {
+        require(norm->weight.size() == 2 && norm->output.size() == 2 && std::isfinite(norm->eps) &&
+                norm->eps > 0.0F, "allreduce_sliced_finish: invalid RMSNorm profile");
+        for (int rank = 0; rank < 2; ++rank) {
+            require(norm->output[rank].dtype == DType::BF16 &&
+                    norm->weight[rank].numel() == buffer[0].ne[0] &&
+                    norm->output[rank].numel() == buffer[0].numel(),
+                    "allreduce_sliced_finish: invalid RMSNorm weight/output");
+        }
+    }
+    // Each rank pushes its own completed slices into the peer's staging: the copy engine reads
+    // local memory while the peer's GEMM occupies the peer's, and waits only on local events.
+    const std::size_t token_bytes = static_cast<std::size_t>(buffer[0].ne[0]) * sizeof(std::uint16_t);
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < 2; ++rank) {
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        const cudaStream_t transfer = events.transfer_stream(rank);
+        CUDA_CHECK(cudaStreamWaitEvent(transfer, events.transfer_start(1 - rank), 0));
+        std::int32_t begin = 0;
+        for (std::size_t i = 0; i < slice_end.size(); ++i) {
+            CUDA_CHECK(cudaStreamWaitEvent(transfer, events.slice_ready(rank, static_cast<int>(i)), 0));
+            const std::size_t offset = static_cast<std::size_t>(begin) * token_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(byte_offset(staging[1 - rank].data, offset),
+                                       byte_offset(buffer[rank].data, offset),
+                                       static_cast<std::size_t>(slice_end[i] - begin) * token_bytes,
+                                       cudaMemcpyDeviceToDevice, transfer));
+            begin = slice_end[i];
+        }
+        CUDA_CHECK(cudaEventRecord(events.transfer_done(rank), transfer));
+    }
+    // The combine reads the peer's push into staging[rank] and overwrites buffer[rank], which
+    // this rank's own push reads.
+    for (int rank = 0; rank < 2; ++rank) {
+        const DeviceContext& local = *ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        CUDA_CHECK(cudaStreamWaitEvent(local.stream, events.transfer_done(rank), 0));
+        CUDA_CHECK(cudaStreamWaitEvent(local.stream, events.transfer_done(1 - rank), 0));
+        Tensor accumulator = buffer[rank];
+        detail::residual_add_launch(staging[rank], accumulator, local.stream);
+        if (norm != nullptr) {
+            Tensor normalized = norm->output[rank];
+            rmsnorm(buffer[rank], norm->weight[rank], norm->eps, norm->unit_offset, normalized,
+                    local.stream);
         }
     }
 }

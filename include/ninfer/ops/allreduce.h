@@ -140,8 +140,9 @@ struct ReplicatedRmsNorm {
 bool enable_peer_access(const ExecutionContext& ec);
 
 // The reusable cross-device transport: two ordering events per device, created with timing
-// disabled, plus fixed SM70 TP2/TP4 packet mailboxes/epochs when direct P2P was qualified. All
-// resources are allocated explicitly at startup and owned by this stream domain.
+// disabled, plus fixed SM70 TP2/TP4 packet mailboxes/epochs when direct P2P was qualified and
+// TP2's sliced-transfer streams. All resources are allocated explicitly at startup and owned by
+// this stream domain.
 //
 //   inputs_ready(r) - recorded on rank r's stream once the inputs rank r contributes are complete;
 //                     the peer waits on it before reading them.
@@ -201,6 +202,21 @@ public:
         return kDevicePacketMaxBytes;
     }
 
+    // TP2 sliced transfer: a startup-owned copy stream per rank pushes its completed token slices
+    // of a wide row-parallel output into the peer's staging while the next slice's GEMM runs.
+    //   transfer_start(r)  - recorded on rank r's compute stream before the producing GEMMs;
+    //                        orders the peer's pushes into r's staging after earlier readers.
+    //   slice_ready(r, i)  - recorded on rank r's compute stream once slice i is complete.
+    //   transfer_done(r)   - recorded on rank r's transfer stream after its last push.
+    static constexpr int kTransferSlices = 4;
+    [[nodiscard]] bool sliced_transfer() const noexcept { return transfer_[0].stream != nullptr; }
+    [[nodiscard]] cudaStream_t transfer_stream(int rank) const noexcept { return transfer_[rank].stream; }
+    [[nodiscard]] cudaEvent_t transfer_start(int rank) const noexcept { return transfer_[rank].start; }
+    [[nodiscard]] cudaEvent_t transfer_done(int rank) const noexcept { return transfer_[rank].done; }
+    [[nodiscard]] cudaEvent_t slice_ready(int rank, int slice) const noexcept {
+        return transfer_[rank].slice[static_cast<std::size_t>(slice)];
+    }
+
     // False for a moved-from instance.
     [[nodiscard]] bool live() const noexcept {
         if (ranks_ != 2 && ranks_ != 4) { return false; }
@@ -211,8 +227,17 @@ public:
     }
 
 private:
+    struct Transfer {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t start   = nullptr;
+        cudaEvent_t done    = nullptr;
+        std::array<cudaEvent_t, kTransferSlices> slice{};
+    };
+    void destroy_transfer() noexcept;
+
     std::array<cudaEvent_t, kMaximumExecutionDevices> inputs_ready_{};
     std::array<cudaEvent_t, kMaximumExecutionDevices> pull_done_{};
+    std::array<Transfer, 2> transfer_{};
     std::array<DeviceBuffer, kMaximumExecutionDevices> packets_{};
     std::array<std::unique_ptr<PinnedHostBuffer>, 2> host_packets_{};
     std::array<std::array<void*, 2>, 2> host_packet_aliases_{};

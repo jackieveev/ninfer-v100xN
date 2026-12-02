@@ -63,6 +63,14 @@ pinned experiment was slower in whole-prefill profiling and is retained only as 
 version was tried first and rejected: it carried a cross-call write-after-read hazard, where a
 second call could overwrite a staging buffer a previous call's peer read had not yet consumed.
 
+Wide SM70 NVFP4/FP8 row-parallel projections with at least 1024 tokens use a sliced form instead
+(`linear_add_row_parallel`, `detail::allreduce_sliced_*`). Each rank runs its CUTLASS GEMM in up
+to four token slices from one dequantized weight image; a startup-owned transfer stream per rank
+*pushes* each completed slice into the peer's staging while the next slice computes. The same
+cross-call hazard is closed by `transfer_start` (the peer's staging is free) and the combine's
+wait on both ranks' `transfer_done`. Push, not pull: a side-stream pull reads the peer's HBM
+while the peer's GEMM is using it and measured 7.2–7.6 GB/s on the PCIe host versus 9.8 GB/s.
+
 Measured costs:
 
 | Quantity | Value |

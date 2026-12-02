@@ -101,7 +101,7 @@ std::size_t gemm_workspace_bytes(int n, int k, int cols) {
 
 template <bool Fused, bool UnscaledFp32 = false>
 void run_gemm(const cutlass::half_t* input, const cutlass::half_t* weight, const Weight& w,
-              Tensor& out, int t, DeviceSpan scratch, cudaStream_t stream) {
+              void* out, int t, DeviceSpan scratch, cudaStream_t stream) {
     using Operation = std::conditional_t<UnscaledFp32, Fp32Gemm,
                                          std::conditional_t<Fused, RowScaledGemm, PlainGemm>>;
     using Output = typename Operation::ElementC;
@@ -109,8 +109,8 @@ void run_gemm(const cutlass::half_t* input, const cutlass::half_t* weight, const
     typename Operation::Arguments args{
         shape, {input, w.k}, {weight, w.k},
         {Fused ? static_cast<const Output*>(w.scales)
-               : static_cast<const Output*>(out.data), Fused ? 0 : w.n},
-        {static_cast<Output*>(out.data), w.n}, {1.0F, 0.0F}, 1};
+               : static_cast<const Output*>(out), Fused ? 0 : w.n},
+        {static_cast<Output*>(out), w.n}, {1.0F, 0.0F}, 1};
     Operation op;
     cutlass::Status status = op.can_implement(args);
     if (status != cutlass::Status::kSuccess) {
@@ -129,7 +129,7 @@ void run_gemm(const cutlass::half_t* input, const cutlass::half_t* weight, const
         if (w.qtype == QType::FP8_E4M3FN_BLOCK128_BF16S) { return; }
         const std::int64_t count = static_cast<std::int64_t>(t) * w.n;
         scale_rows_kernel<<<static_cast<int>((count + 255) / 256), 256, 0, stream>>>(
-            static_cast<__nv_bfloat16*>(out.data), static_cast<const __nv_bfloat16*>(w.scales),
+            static_cast<__nv_bfloat16*>(out), static_cast<const __nv_bfloat16*>(w.scales),
             count, w.n);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -147,10 +147,14 @@ namespace {
 
 template <bool UnscaledFp32>
 void launch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
-            cudaStream_t stream) {
+            cudaStream_t stream, std::span<const std::int32_t> slice_end,
+            const std::function<void(int)>& after_slice) {
     const int n = w.n;
     const int k = w.k;
     const int t = x.ne[1];
+    if (slice_end.empty() || slice_end.back() != t) {
+        throw std::invalid_argument("fp8_cutlass_sm70: slices must cover every token");
+    }
     const std::size_t gemm_bytes = gemm_workspace_bytes(n, k, t);
     auto scope = ws.scope();
     Scratch<WorkspaceArena> scratch = allocate_scratch(ws, n, k, t, gemm_bytes);
@@ -170,12 +174,23 @@ void launch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
         static_cast<const __nv_bfloat16*>(x.data), input, input_count);
     CUDA_CHECK(cudaGetLastError());
 
-    if constexpr (UnscaledFp32) {
-        run_gemm<false, true>(input, weight, w, out, t, scratch.gemm, stream);
-    } else if (w.qtype != QType::FP8_E4M3FN_BLOCK128_BF16S && fuse_row_scale(n, k, t)) {
-        run_gemm<true>(input, weight, w, out, t, scratch.gemm, stream);
-    } else {
-        run_gemm<false>(input, weight, w, out, t, scratch.gemm, stream);
+    const bool fused = w.qtype != QType::FP8_E4M3FN_BLOCK128_BF16S && fuse_row_scale(n, k, t);
+    const std::size_t out_element = UnscaledFp32 ? sizeof(float) : sizeof(std::uint16_t);
+    int begin = 0;
+    for (std::size_t slice = 0; slice < slice_end.size(); ++slice) {
+        const int rows = slice_end[slice] - begin;
+        const cutlass::half_t* slice_input = input + static_cast<std::int64_t>(begin) * k;
+        void* slice_out = static_cast<std::uint8_t*>(out.data) +
+                          static_cast<std::size_t>(begin) * n * out_element;
+        if constexpr (UnscaledFp32) {
+            run_gemm<false, true>(slice_input, weight, w, slice_out, rows, scratch.gemm, stream);
+        } else if (fused) {
+            run_gemm<true>(slice_input, weight, w, slice_out, rows, scratch.gemm, stream);
+        } else {
+            run_gemm<false>(slice_input, weight, w, slice_out, rows, scratch.gemm, stream);
+        }
+        if (after_slice) { after_slice(static_cast<int>(slice)); }
+        begin = slice_end[slice];
     }
 }
 
@@ -183,12 +198,21 @@ void launch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
 
 void fp8_cutlass_sm70_launch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
                              cudaStream_t stream) {
-    launch<false>(x, w, out, ws, stream);
+    const std::int32_t whole = x.ne[1];
+    launch<false>(x, w, out, ws, stream, std::span(&whole, 1), {});
+}
+
+void fp8_cutlass_sm70_sliced_launch(const Tensor& x, const Weight& w, Tensor& out,
+                                    WorkspaceArena& ws, cudaStream_t stream,
+                                    std::span<const std::int32_t> slice_end,
+                                    const std::function<void(int)>& after_slice) {
+    launch<false>(x, w, out, ws, stream, slice_end, after_slice);
 }
 
 void fp8_cutlass_sm70_unscaled_fp32_launch(const Tensor& x, const Weight& w, Tensor& out,
                                            WorkspaceArena& ws, cudaStream_t stream) {
-    launch<true>(x, w, out, ws, stream);
+    const std::int32_t whole = x.ne[1];
+    launch<true>(x, w, out, ws, stream, std::span(&whole, 1), {});
 }
 
 } // namespace ninfer::ops::detail
