@@ -63,10 +63,11 @@ GPU residency is frozen when the Engine starts:
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: a
 text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
 exclusive. The default speculative and Vision settings produce the smallest resident profile.
-`--vision-max-tokens N` independently bounds merged visual tokens per request (`1..32768`,
-default `32768`) and startup Vision reservations; the prepared text-plus-media prompt still must
-fit `--max-context`. On memory-constrained GPUs a smaller visual budget allows a larger text
-context without promising to process images or videos beyond that separate budget.
+`--vision-max-tokens N` bounds the merged visual tokens of each image or video item
+(`1..32768`, default `32768`) and sizes the startup Vision reservations; the tower encodes one item
+at a time. All items together only need to fit `--max-context` with the text. On memory-constrained
+GPUs a smaller per-item budget allows a larger text context; an item above it is rejected rather
+than shrunk.
 QUASAR TP2/MTP4 passes the existing Vision/prefix integration test at 4096 capacity, including
 the visual-prefix bridge. The older official-NVFP4 cached/cold discrepancy remains separate;
 see [test status](../tests/README.md#experimental-tp2-vision-status). CLI processes do not share
@@ -195,7 +196,7 @@ are a measured choice, not the 35B-A3B semantic limit.
 | `--lm-head-draft` | optimized proposal head | off |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--vision-device gpu\|cpu` | visual encoder placement; requires `--vision` for CPU; CPU weights remain in host RAM, final BF16 embeddings upload; may change numerical outputs | `gpu` |
-| `--vision-max-tokens N` | merged visual tokens per prompt and startup Vision reservation, independent of text context (`1..32768`) | `32768` |
+| `--vision-max-tokens N` | merged visual tokens per image/video item and startup Vision reservation; all items together only need to fit `--max-context` (`1..32768`) | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
 | `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |

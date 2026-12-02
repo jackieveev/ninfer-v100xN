@@ -103,10 +103,11 @@ and prefill chunks are workload points and private implementation routes, not di
 The configured prefill chunk controls target workspace and request decomposition; its default 1024
 does not cap an Op's `T`.
 
-Vision uses different axes. `P` is the aggregate raw-patch count and must be a positive multiple of
-4 because of the 2x2 spatial merge; `V=P/4` is the aggregate merged-token count. The registered 27B
-processor/implementation envelope is `4<=P<=131072` and `1<=V<=32768`, with the frontend's media,
-attention-pair, and prompt budgets imposing any additional request-specific restriction. These
+Vision uses different axes. `P` is one item's raw-patch count and must be a positive multiple of
+4 because of the 2x2 spatial merge; `V=P/4` is its merged-token count. The tower encodes one item
+at a time; the registered 27B processor/implementation envelope per item is `4<=P<=131072` and
+`1<=V<=32768`, with the frontend's media and prompt budgets imposing any additional
+request-specific restriction. These
 Vision columns are not Text token `T` and are not expanded beyond that envelope.
 
 ## 3. Shared decoder layer skeleton
@@ -327,9 +328,10 @@ The native processor accepts structured text/image/video message parts. For each
 8. computes `rope_delta` for subsequent Text decode positions.
 
 Images repeat a frame to form the temporal pair. Videos are sampled at the configured rate and
-packed in temporal pairs. Media items have no standalone count limit; aggregate source bytes,
-decoded pixels, 131,072 raw patches, 32,768 merged Vision tokens, and Engine `max_context` admit the
-work. The prepared BF16 rows are the exact host representation copied into Vision execution, so no
+packed in temporal pairs. Media items have no standalone count limit. Each item is bounded by
+decoded pixels, 131,072 raw patches and 32,768 merged Vision tokens (or the configured per-item
+`--vision-max-tokens`); the prompt is bounded by aggregate source bytes, the media live-byte account
+and Engine `max_context`. The prepared BF16 rows are the exact host representation copied into Vision execution, so no
 host FP32 payload or device FP32-to-BF16 staging conversion exists.
 
 ## 10. Vision tower

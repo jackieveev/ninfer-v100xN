@@ -148,8 +148,8 @@ std::string serve_usage_text(const char* argv0) {
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
            "       --vision enables media; --vision-device gpu (default) or cpu selects the encoder\n"
-           "       --vision-max-tokens N bounds merged visual tokens per prompt (1..32768, default 32768)\n"
-           "       independently of text context; smaller budgets reduce reserved Vision memory\n"
+           "       --vision-max-tokens N bounds merged visual tokens per image/video item (1..32768, default 32768);\n"
+           "       smaller budgets reduce reserved Vision memory; all items together only need to fit --max-context\n"
            "       --kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom\n"

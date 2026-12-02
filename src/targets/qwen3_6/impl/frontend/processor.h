@@ -63,8 +63,6 @@ struct VisionItem {
 
 struct PreprocessStats {
     std::size_t media_items              = 0;
-    std::size_t degraded_media_items     = 0;
-    std::size_t dropped_media_items      = 0;
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
     std::uint64_t vision_tokens          = 0;
@@ -86,8 +84,6 @@ struct PreprocessStats {
 struct ProcessorOptions {
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
-    // Oldest-image shrink ceiling when a multi-image request exceeds the Vision token budget.
-    std::uint64_t degraded_image_max_pixels = 64ULL * 32ULL * 32ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;
     std::uint64_t video_max_pixels = 4ULL * 1024ULL * 1024ULL;
     // Encoded bytes are aggregate per prompt. Decode limits are per item; the fixed worker pool
@@ -97,8 +93,12 @@ struct ProcessorOptions {
     std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
     double max_video_duration_seconds      = 600.0;
+    // Per Vision item: the GPU tower encodes one item at a time into a reservation of this extent.
+    // A prompt's aggregate visual tokens are bounded only by the Engine context.
     std::uint64_t max_raw_patches          = kMaximumVisionRawPatches;
     std::uint64_t max_vision_tokens        = kMaximumVisionTokens;
+    // Aggregate BF16 patch payload one prompt may reference; it must fit the live-byte account.
+    std::size_t max_request_payload_bytes  = kDefaultMediaLiveBytes;
     double video_fps                       = 2.0;
     int video_min_frames                   = 4;
     int video_max_frames                   = 768;

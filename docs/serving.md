@@ -299,13 +299,16 @@ OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The separately configurable
-`--vision-max-tokens` limits merged visual tokens across the prompt (four raw patches per merged
-token); it defaults to 32,768, and the effective Vision limit is
-`min(--max-context, --vision-max-tokens)`. Both its media-processing allowance and the startup
-Vision scratch/output reservations use this bound. A smaller visual-token budget leaves room for
-long text context on memory-constrained hardware; exceeding the media budget returns an error,
-not a shorter image. There is no fixed image/video item-count limit: item count is admitted
-through aggregate source-byte, decoded-pixel, raw-patch, Vision-token, and live-memory budgets.
+`--vision-max-tokens` limits the merged visual tokens of each image or video item (four raw
+patches per merged token); it defaults to 32,768, and the effective per-item limit is
+`min(--max-context, --vision-max-tokens)`. The GPU tower encodes one item at a time, so the startup
+Vision scratch/output reservations use this per-item bound. A smaller value saves Vision memory on
+memory-constrained hardware; an item above it returns an error, not a shorter image. A prompt's
+items together are bounded only by `--max-context`, like text, so agent histories that resend
+earlier screenshots are admitted unchanged until the context is full. With prefix reuse, only
+items after the reused prefix enter the tower. There is no fixed item-count limit; besides the
+context, a prompt's media must fit the aggregate source-byte limit and `--media-live-mib`, which
+holds all of its prepared patch payloads at once.
 
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
 pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality, so repeated media
@@ -675,7 +678,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--max-output-tokens N` | server-wide hard output limit for Chat Completions, Responses and Messages; `0` disables it | `0` |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--vision-device gpu\|cpu` | visual encoder placement; requires `--vision` for CPU; CPU weights remain in host RAM, final BF16 embeddings upload; may change numerical outputs | `gpu` |
-| `--vision-max-tokens N` | merged visual-token limit per prompt and reserved Vision workspace bound, independent of the text context ceiling; `1..32768` | `32768` |
+| `--vision-max-tokens N` | merged visual-token limit per image/video item and reserved Vision workspace bound; a prompt's items together only need to fit `--max-context`; `1..32768` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--no-thinking` | disable thinking by default | thinking on |

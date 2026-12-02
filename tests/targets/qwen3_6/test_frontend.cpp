@@ -1225,10 +1225,30 @@ int test_visual_budget_independent_of_text_context() {
     bool rejected = false;
     try {
         (void)prepare_image(blocked);
-    } catch (const fi::ProcessorError& error) {
-        rejected = error.kind() == fi::ProcessorErrorKind::BudgetExceeded;
+    } catch (const ninfer::RequestError& error) {
+        rejected = error.kind() == ninfer::RequestErrorKind::MediaBudgetExceeded;
     }
     failures += check(rejected, "visual token limit did not reject excess media");
+
+    // The limit is per item: agent histories resend earlier screenshots, so their sum may exceed
+    // it while each image fits the per-item tower reservation.
+    ninfer::ChatMessage history;
+    history.role = ninfer::ChatRole::User;
+    for (std::uint8_t value : {std::uint8_t{10}, std::uint8_t{90}, std::uint8_t{170}}) {
+        ninfer::MessagePart image;
+        image.kind = ninfer::MessagePartKind::Media;
+        image.media.kind = ninfer::MediaKind::Image;
+        image.media.bytes = block_ppm(64, 64, value);
+        image.media.media_type = "image/x-portable-pixmap";
+        image.media.source_name = "history.ppm";
+        history.parts.push_back(std::move(image));
+    }
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(history));
+    const auto prepared = allowed.prepare(std::move(input));
+    const auto& data = FrontendFactory::inspect(prepared);
+    failures += check(data.vision_items.size() == 3 && data.prepare.vision_tokens == 12,
+                      "per-item visual limit rejected or altered a multi-image history");
     return failures;
 }
 

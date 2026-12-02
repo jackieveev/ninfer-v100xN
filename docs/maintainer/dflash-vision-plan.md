@@ -80,7 +80,7 @@
 5. **BF16/INT8 等显式边界保持。** 本次接线不引入新数值 profile；若需要改动 Op，先确定完整数学 oracle、public operands、显式 cast/state 边界与输出阈值。不能以复刻生产 reduction tree 代替独立 oracle。
 6. **状态以已提交边界为准。** 拒绝草稿、部分提交、stop/cancel 后，target KV/GDN、DFlash pending features/context/local KV 和 rewrite checkpoint 不能各走各的 frontier。
 7. **保持 startup-fixed Engine 和 family ownership。** 不新增逐请求切 None/MTP 的隐式 fallback；混合请求使用统一 DFlash backend 与现有 compact batch。不要按是否有图额外拆成两个 Engine。
-8. **不改媒体预算策略。** 邻近的 [Vision/media budget 设计](vision-media-budget-policy.md) 是独立待实施工作；本任务保护当前有效行为，不顺带实施、覆盖或声称已完成该设计。
+8. **不改媒体预算策略。** `--vision-max-tokens` 按单个媒体项计（见 [serving.md](../serving.md)）；本任务保持该契约不变。
 
 ## 5. 实施顺序与每步完成条件
 

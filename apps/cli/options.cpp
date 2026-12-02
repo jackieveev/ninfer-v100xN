@@ -141,8 +141,8 @@ std::string usage_text(const char* argv0) {
            "--volta-fast-decode selects experimental QUASAR TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ.\n"
            "--ram-kv-window enables experimental approximate Q/K mean-vector RAM-KV retrieval (SM70, 27B Text/MTP, TP1/TP2/PP2).\n"
            "It changes long-history attention. Default archive budget: 32000000000 bytes; not a process RSS cap.\n"
-           "--vision-max-tokens N bounds merged visual tokens per prompt (1..32768, default 32768),\n"
-           "independently of text context; smaller budgets reduce reserved Vision memory.\n"
+           "--vision-max-tokens N bounds merged visual tokens per image/video item (1..32768, default 32768);\n"
+           "smaller budgets reduce reserved Vision memory. A prompt's items together only need to fit --max-context.\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom.\n"

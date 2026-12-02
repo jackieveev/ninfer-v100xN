@@ -36,8 +36,8 @@ host CPU affinity; benchmark CPU use should remain below the operator's 85% ceil
 Use the QUASAR v3 artifact; GGUF-derived Q4_K_M cannot enable Vision. The profile below
 uses 98K text capacity and 4096 visual tokens, sufficient for the bundled five-second video.
 A chart image also passes at 180K capacity with 1024 visual tokens; these are capacity
-configurations, not measurements of an equally occupied prompt. `--vision-max-tokens` bounds merged visual tokens, while the complete
-text-plus-media prompt must also fit `--max-context`.
+configurations, not measurements of an equally occupied prompt. `--vision-max-tokens` bounds each item's merged visual tokens, while the complete
+text-plus-media prompt must fit `--max-context`.
 
 ```bash
 env LD_LIBRARY_PATH="$PWD/build/_deps/install/lib:/usr/local/cuda-12.8/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

@@ -303,7 +303,7 @@ class NInferGui(QWidget):
                                       "CPU 使用 FP32 计算并保留 BF16 激活边界，输出可能有数值差异，未做 GPQA。\n"
                                       "CPU 模式将 API 准备/排队超时设为 10 分钟，以容纳慢速媒体编码。")
         self.vision_max_tokens = self._spin(1024, 1, 32768, 128)
-        self.vision_max_tokens.setToolTip("每个请求的图片/视频合计视觉 token 上限；增加会占用更多显存。")
+        self.vision_max_tokens.setToolTip("单张图片/单段视频的视觉 token 上限；增加会占用更多显存。多张合计只受上下文容量限制。")
         self.volta_fast_decode = QCheckBox("实验：NVFP4 / MTP 快速数值路径")
         self.volta_long_attention = QCheckBox("实验：完整历史长注意力（文本 / 图片 / 视频）")
         self.ram_kv = QCheckBox("实验：RAM-KV 近似历史检索")
