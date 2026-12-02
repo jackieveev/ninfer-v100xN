@@ -239,8 +239,12 @@ struct Sm70D256SplitDTraits {
   using SmemLayoutV =
       Layout<Shape<Shape<_2, Int<kBlockN / 2>>, Shape<_32, Int<kDChunk / 32>>>,
              Stride<Stride<_32, Int<2 * kDChunk>>, Stride<_1, _64>>>;
+  // The PV A-fragment loads read eight consecutive rows at one 8-byte column offset. A 128-byte
+  // row pitch maps all eight onto the same bank pair (8-way conflict); pitch 68 advances each row
+  // by one bank pair, exactly like SmemLayoutK, so the eight rows land on distinct banks.
+  static constexpr int kPPitch = kBlockN + 4;
   using SmemLayoutP =
-      Layout<Shape<Int<kBlockM>, Int<kBlockN>>, Stride<Int<kBlockN>, _1>>;
+      Layout<Shape<Int<kBlockM>, Int<kBlockN>>, Stride<Int<kPPitch>, _1>>;
 
   using SmemCopyAtom =
       Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>;
@@ -277,14 +281,14 @@ struct Sm70D256SplitDTraits {
   static constexpr int kKStageElements = 4416;
   static_assert(kKStageElements >= cosize(SmemLayoutK{}));
   static_assert(kKStageElements + cosize(SmemLayoutK{}) <=
-                2 * kKVElements + size(SmemLayoutP{}));
-  static constexpr int kPElements = size(SmemLayoutP{});
+                2 * kKVElements + cosize(SmemLayoutP{}));
+  static constexpr int kPElements = cosize(SmemLayoutP{});
   static constexpr int kExchangeRows = kMmaGroups * kGroupRows;
   static constexpr int kTensorSmemBytes =
       (kQElements + 2 * kKVElements + kPElements) * sizeof(Element);
   static constexpr int kExchangeBytes = 2 * kExchangeRows * sizeof(float);
   static constexpr int kSmemBytes = kTensorSmemBytes + kExchangeBytes;
-  static_assert(kSmemBytes == 57856);
+  static_assert(kSmemBytes == 58360);
 };
 
 template <typename TiledCopy, typename SrcTensor, typename DstTensor>
@@ -577,8 +581,11 @@ __global__ void splitd_prefill_kernel(
 
   // Positions are an observable input; never infer causal visibility from lengths.
   int max_kv_for_tile = 1;
+  int min_last_key = 0x7fffffff;
   for (int row = 0; row < kBlockM && query_row_base + row < query_len; ++row) {
-    max_kv_for_tile = max(max_kv_for_tile, positions[query_row_base + row] + 1);
+    const int position = positions[query_row_base + row];
+    max_kv_for_tile = max(max_kv_for_tile, position + 1);
+    min_last_key = min(min_last_key, position);
   }
   const int n_block_limit = max_kv_for_tile < kv_len ? max_kv_for_tile : kv_len;
   const int visible_n_blocks = cute::ceil_div(n_block_limit, kBlockN);
@@ -692,12 +699,17 @@ __global__ void splitd_prefill_kernel(
 
     auto score_coordinates = qk_mma_thread.partition_C(
         make_identity_tensor(Shape<Int<Traits::kQkWarpRows>, Int<kBlockN>>{}));
+    // A block whose keys all exist and are visible to every valid row needs no per-score mask.
+    // Rows past query_len are padding whose output is never stored.
+    const int block_last_key = n_block * kBlockN + kBlockN - 1;
+    if (block_last_key >= kv_len || block_last_key > min_last_key) {
 #pragma unroll
-    for (int i = 0; i < size(acc_s); ++i) {
-      const int query_row = query_row_base + qk_row_base + get<0>(score_coordinates(i));
-      const int key_row = n_block * kBlockN + get<1>(score_coordinates(i));
-      const int last_key = query_row < query_len ? positions[query_row] : -1;
-      if (key_row >= kv_len || key_row > last_key) acc_s(i) = -INFINITY;
+      for (int i = 0; i < size(acc_s); ++i) {
+        const int query_row = query_row_base + qk_row_base + get<0>(score_coordinates(i));
+        const int key_row = n_block * kBlockN + get<1>(score_coordinates(i));
+        const int last_key = query_row < query_len ? positions[query_row] : -1;
+        if (key_row >= kv_len || key_row > last_key) acc_s(i) = -INFINITY;
+      }
     }
     Element* p_smem_ptr = kv_smem_ptr + 2 * Traits::kKVElements;
     float* row_scale_exchange =
@@ -714,11 +726,13 @@ __global__ void splitd_prefill_kernel(
     auto cS =
         make_identity_tensor(Shape<Int<Traits::kQkWarpRows>, Int<kBlockN>>{});
     auto tScS = qk_mma_thread.partition_C(cS);
+    // Accumulator values 2j and 2j+1 are adjacent columns of one row: store them as one half2.
 #pragma unroll
-    for (int i = 0; i < size(acc_s); ++i) {
+    for (int i = 0; i < size(acc_s); i += 2) {
       const int row = get<0>(tScS(i));
       const int col = get<1>(tScS(i));
-      sP(qk_row_base + row, col) = Element(acc_s(i));
+      *reinterpret_cast<__half2*>(&sP(qk_row_base + row, col)) =
+          __floats2half2_rn(acc_s(i), acc_s(i + 1));
     }
     __syncthreads();
 

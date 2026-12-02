@@ -28,6 +28,21 @@ full-vocabulary logits over 198 corpus positions, including the 64K prompt, are 
 to the previous build. A 4096-token prefill chunk instead gained only 1.8% for 188 MiB more
 workspace (about 11K tokens of context on these cards) and was not adopted.
 
+### Split-D prefill P layout and visible-block mask skip
+
+Phase timing (`clock64` ablation; no profiler counters are available on this host) showed the
+Split-D kernel's per-key-block cost split as QK about 43%, PV about 28%, global loads about
+12% and softmax about 10%. The 64-wide P tile in shared memory had a pitch of 64 halves, so the
+PV A-fragment loads were 8-way bank-conflicted. The tile now has pitch 68 (shared memory
+58360 bytes, 504 bytes more), the accumulator writes are packed `__half2` stores, and key blocks
+whose last key is visible to every valid query row skip the per-score mask. The arithmetic is
+unchanged. The isolated kernel at the 64K shape improves from 38.0 to 31.7 ms (best of
+interleaved runs, about 12.6% sustained); whole 64K prefill improves by 2.6% on average
+(paired runs +2.1%, +3.4%, +2.3%), below the 3% adoption bar used for the preceding
+experiments and retained at the user's explicit request. Teacher-forced logits and decode
+output are byte-identical to the previous build, and the head-local FP64 prefill oracle and
+`ninfer_gqa_attention_test` pass.
+
 ## TP2 PCIe sampled MTP and Split-D prefill (2026-11-09)
 
 Host: 2 × V100-SXM2 16 GB on PCIe 3.0 P2P without NVLink, 175 W limit, CUDA 12.8 / SM70.
